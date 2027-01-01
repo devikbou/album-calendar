@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Album calendar</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#dfe6e4;--card:#fff;--ink:#17232b;--mute:#5d6b72;--hot:#c2255c;--line:#c3cecc;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#141c21;--card:#1f2a31;--ink:#eef3f2;--mute:#9dadb3;--hot:#ff6b9d;--line:#34434b;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px 16px;background:var(--bg);color:var(--ink);font:15px/1.5 'Bricolage Grotesque',system-ui,sans-serif}
+main{max-width:1100px;margin:auto}
+h1{font-size:clamp(2rem,6vw,3.5rem);font-weight:800;margin:0 0 16px;line-height:1}
+button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:9px 12px}
+button{cursor:pointer}
+button.main{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+form{display:flex;gap:8px;flex-wrap:wrap}
+form input{flex:1;min-width:180px}
+#status{min-height:1.5em;color:var(--mute);margin:8px 0}
+#results{display:flex;gap:10px;overflow-x:auto}
+.pick{width:130px;flex:none;text-align:left;padding:8px}
+.pick img{width:100%;display:block}
+.pick[aria-pressed=true]{outline:3px solid var(--hot)}
+#detail{display:flex;gap:20px;flex-wrap:wrap;background:var(--card);padding:16px;border-radius:8px;margin:12px 0}
+#detail[hidden]{display:none}
+#detail>img{width:200px;height:200px}
+#detail div{flex:1;min-width:220px}
+#detail h2{margin:0;line-height:1.15}
+#detail p{margin:4px 0;color:var(--mute)}
+.year{display:flex;align-items:center;gap:12px;margin:24px 0 12px;font-size:1.6rem;font-weight:800}
+.month{background:var(--card);border-radius:8px;padding:12px;max-width:640px}
+.year{max-width:640px;justify-content:space-between}
+.grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.grid span,.grid button{aspect-ratio:1;display:grid;place-items:center;padding:0;border:0;border-radius:4px;min-width:0}
+.grid span.h{color:var(--mute)}
+.grid button{background:center/cover;color:#fff;font-weight:800;text-shadow:0 0 4px #000}
+.grid .new{outline:3px solid var(--hot)}
+dialog{width:min(260px,90vw);border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);padding:14px}
+dialog::backdrop{background:#0008}
+dialog img{width:100%;display:block}
+dialog h3{margin:8px 0 0;line-height:1.2}
+dialog p{margin:2px 0 8px;color:var(--mute)}
+dialog a{display:block;color:var(--hot);margin-bottom:10px}
+.grid button{position:relative}
+.grid small,.grid b{position:absolute;right:3px;font-size:11px;line-height:1}
+.grid small{top:3px}.grid b{bottom:3px;font-size:16px}
+.grid .heard{box-shadow:inset 0 0 0 100px #0007}
+.item{margin-bottom:16px;padding-bottom:16px;border-bottom:1px solid var(--line)}
+.files{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+</style>
+</head>
+<body>
+<main>
+<h1>Album calendar</h1>
+<form id="search">
+<input id="query" placeholder="Album and artist, or an Apple Music link" aria-label="Album name, optionally with the artist" required>
+<button class="main">Search</button>
+</form>
+<div id="status" role="status"></div>
+<div id="results"></div>
+<section id="detail" hidden></section>
+<div class="year"><button id="prev" aria-label="Previous month">‹</button><span id="year"></span><button id="next" aria-label="Next month">›</button></div>
+<div id="months"></div>
+<div class="files">
+<button id="export">Export to Excel</button>
+<button id="import">Import Excel file</button>
+<input id="file" type="file" accept=".xlsx" hidden>
+</div>
+<dialog id="preview"></dialog>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const names=['January','February','March','April','May','June','July','August','September','October','November','December'];
+let year=new Date().getFullYear(),month=new Date().getMonth(),fresh='',saved={};
+try{saved=JSON.parse(localStorage.getItem('albumCal'))||{}}catch(e){}
+for(const k in saved)if(!Array.isArray(saved[k]))saved[k]=[saved[k]];
+const save=()=>{try{localStorage.setItem('albumCal',JSON.stringify(saved))}catch(e){}};
+const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n};
+
+/* JSONP: works even when the page is opened as a local file */
+let n=0;
+function itunes(path){return new Promise((ok,no)=>{
+ const cb='cb'+(++n),s=el('script');
+ const done=()=>{clearTimeout(t);s.remove();window[cb]=()=>{}};
+ const t=setTimeout(()=>{done();no()},10000);
+ window[cb]=d=>{done();ok(d.results)};
+ s.onerror=()=>{done();no()};
+ s.src='https://itunes.apple.com/'+path+'&callback='+cb;
+ document.body.append(s);
+})}
+const art=(a,size)=>(a.artworkUrl100||'').replace('100x100',size+'x'+size);
+
+async function find(query){
+ /* a pasted Apple Music link goes straight to that album */
+ const url=query.match(/(?:music|itunes)\.apple\.com\/(?:([a-z]{2})\/)?album\/(?:[^\/?#]+\/)?(?:id)?(\d+)/i);
+ if(url){
+  const r=await itunes('lookup?id='+url[2]+'&country='+(url[1]||'us'));
+  return r.filter(x=>x.collectionId);
+ }
+ let failed=0;
+ const get=p=>itunes(p).catch(()=>{failed++;return[]});
+ const term=encodeURIComponent(query);
+ const found=new Map();
+ const add=list=>list.forEach(x=>{if(x.collectionId&&x.collectionName&&!found.has(x.collectionId))found.set(x.collectionId,x)});
+ (await Promise.all([
+  get('search?entity=album&limit=25&country=cl&term='+term),
+  get('search?entity=album&limit=25&country=us&term='+term),
+  get('search?entity=song&limit=50&country=cl&term='+term)
+ ])).forEach(add);
+
+ const words=query.split(/\s+/).map(norm).filter(Boolean);
+ const score=a=>{const t=norm(a.collectionName+a.artistName);return words.filter(w=>t.includes(w)).length/words.length};
+
+ /* nothing matches every word: read the artist's full album list */
+ if(![...found.values()].some(a=>score(a)===1)){
+  const q=norm(query);
+  let artist=[...found.values()].find(a=>a.artistId&&q.includes(norm(a.artistName)));
+  const raw=query.split(/\s+/);
+  const guesses=[raw.slice(-2),raw.slice(-1),raw.slice(0,2),raw.slice(0,1)].map(g=>g.join(' '));
+  for(const g of new Set(guesses)){
+   if(artist)break;
+   const who=await get('search?entity=musicArtist&limit=5&country=cl&term='+encodeURIComponent(g));
+   artist=who.find(w=>norm(w.artistName)===norm(g));
+  }
+  if(artist){
+   const name=norm(artist.artistName);
+   const rest=words.filter(w=>!name.includes(w));
+   const all=await get('lookup?entity=album&limit=200&country=cl&id='+artist.artistId);
+   add(all.filter(a=>a.collectionName&&rest.every(w=>norm(a.collectionName).includes(w))));
+  }
+ }
+ if(found.size)return [...found.values()].sort((a,b)=>score(b)-score(a)).slice(0,16);
+
+ /* MusicBrainz: every word must match the title or the artist */
+ try{
+  const words=query.split(/\s+/).map(w=>w.replace(/[^\p{L}\p{N}]/gu,'')).filter(Boolean);
+  const lucene=words.map(w=>'(releasegroup:"'+w+'" OR artist:"'+w+'")').join(' AND ');
+  if(!words.length)return [];
+  const res=await fetch('https://musicbrainz.org/ws/2/release-group/?fmt=json&limit=8&query='+encodeURIComponent(lucene));
+  if(!res.ok)throw 0;
+  const list=(await res.json())['release-groups']||[];
+  if(list.length)return list.map(g=>({
+   collectionName:g.title,
+   artistName:(g['artist-credit']||[]).map(x=>x.name).join(', '),
+   releaseDate:g['first-release-date'],
+   primaryGenreName:g['primary-type'],
+   artworkUrl100:'https://coverartarchive.org/release-group/'+g.id+'/front-500'
+  }));
+ }catch(x){failed++}
+ if(failed)throw new Error('search failed');
+ return [];
+}
+
+$('search').onsubmit=async e=>{
+ e.preventDefault();
+ $('results').replaceChildren();$('detail').hidden=true;
+ $('status').textContent='Searching…';
+ try{
+  const list=await find($('query').value.trim());
+  $('status').textContent=list.length?'Pick the right edition:':'No album found. Paste its Apple Music link in the search bar instead.';
+  list.forEach(a=>{
+   const b=el('button',null,'pick'),i=el('img');i.src=art(a,300);i.alt='';
+   b.append(i,el('div',a.collectionName),el('small',a.artistName));
+   b.onclick=()=>show(a,b);
+   $('results').append(b);
+  });
+  if(list.length)show(list[0],$('results').firstChild);
+ }catch(x){$('status').textContent='The search failed. Check your connection and try again.'}
+};
+
+let current;
+function show(a,btn){
+ current=a;
+ document.querySelectorAll('.pick').forEach(p=>p.setAttribute('aria-pressed',p===btn));
+ const d=$('detail'),img=el('img'),info=el('div');
+ img.src=art(a,600);img.alt='Cover of '+a.collectionName;
+ const add=el('button','Put on a random day','main');
+ add.onclick=()=>place(a);
+ const link=el('a','Open in Apple Music');link.href=a.collectionViewUrl||'https://music.apple.com/search?term='+encodeURIComponent(a.collectionName+' '+a.artistName);link.target='_blank';link.style.color='var(--hot)';
+ info.append(el('h2',a.collectionName),el('p',a.artistName),
+  el('p',[a.releaseDate&&a.releaseDate.slice(0,10),a.primaryGenreName,a.trackCount&&a.trackCount+' tracks'].filter(Boolean).join(', ')),
+  link,el('p'),add);
+ const date=el('input');date.type='date';date.setAttribute('aria-label','Day');
+ const now=new Date(),first=now.getFullYear()===year&&now.getMonth()===month?now.getDate():1;
+ date.value=year+'-'+String(month+1).padStart(2,'0')+'-'+String(first).padStart(2,'0');
+ const pin=el('button','Add to this day');
+ pin.onclick=()=>{
+  if(!date.value){$('status').textContent='Choose a day first.';return}
+  const [y,m,day]=date.value.split('-').map(Number);
+  year=y;month=m-1;put(a,day);
+ };
+ info.append(el('p'),date,' ',pin);
+ d.replaceChildren(img,info);d.hidden=false;
+}
+
+const key=(y,m,d)=>y+'-'+(m+1)+'-'+d;
+function place(a){
+ const days=new Date(year,month+1,0).getDate();
+ const free=[];
+ for(let d=1;d<=days;d++)if(!saved[key(year,month,d)])free.push(d);
+ if(!free.length){$('status').textContent=names[month]+' is full. Pick another month.';return}
+ put(a,free[Math.floor(Math.random()*free.length)]);
+}
+function put(a,d){
+ fresh=key(year,month,d);
+ (saved[fresh]=saved[fresh]||[]).push({t:a.collectionName,a:a.artistName,img:art(a,300),url:a.collectionViewUrl});
+ save();draw();
+ $('status').textContent=a.collectionName+' is on '+names[month]+' '+d+', '+year+'.';
+ document.querySelector('.grid .new').scrollIntoView({behavior:'smooth',block:'center'});
+}
+
+function preview(k){
+ const p=$('preview');
+ const items=(saved[k]||[]).map((a,i)=>{
+  const box=el('div',null,'item');
+  const img=el('img');img.src=a.img;img.alt='';
+  const link=el('a','Open in Apple Music');
+  link.href=a.url||'https://music.apple.com/search?term='+encodeURIComponent(a.t+' '+a.a);
+  link.target='_blank';link.rel='noopener';
+  const heard=el('button',a.heard?'\u2713 Listened':'Mark as listened'),del=el('button','Remove');
+  heard.setAttribute('aria-pressed',!!a.heard);
+  heard.onclick=()=>{a.heard=!a.heard;save();draw();preview(k)};
+  del.onclick=()=>{
+   saved[k].splice(i,1);
+   if(!saved[k].length){delete saved[k];p.close()}else preview(k);
+   save();draw();$('status').textContent='Removed '+a.t+'.';
+  };
+  box.append(img,el('h3',a.t),el('p',a.a),link,heard,' ',del);
+  return box;
+ });
+ const close=el('button','Close','main');
+ close.onclick=()=>p.close();
+ p.replaceChildren(...items,close);
+ if(!p.open)p.showModal();
+}
+function draw(){
+ $('year').textContent=names[month]+' '+year;
+ const g=el('div',null,'grid');
+ ['Mo','Tu','We','Th','Fr','Sa','Su'].forEach(x=>g.append(el('span',x,'h')));
+ for(let i=(new Date(year,month,1).getDay()+6)%7;i>0;i--)g.append(el('span'));
+ for(let d=1;d<=new Date(year,month+1,0).getDate();d++){
+  const k=key(year,month,d),list=saved[k];
+  if(!list){g.append(el('span',d));continue}
+  const heard=list.every(a=>a.heard);
+  const b=el('button',d,k===fresh?'new':'');
+  if(heard)b.classList.add('heard');
+  b.style.backgroundImage='url("'+list[0].img+'")';
+  if(list.length>1)b.append(el('small','+'+(list.length-1)));
+  if(heard)b.append(el('b','\u2713'));
+  b.title=list.map(a=>a.t+' by '+a.a+(a.heard?' (listened)':'')).join('\n');
+  b.setAttribute('aria-label',d+': '+b.title);
+  b.onclick=()=>preview(k);
+  g.append(b);
+ }
+ const box=el('div',null,'month');box.append(g);
+ $('months').replaceChildren(box);
+}
+const step=by=>{const t=new Date(year,month+by,1);year=t.getFullYear();month=t.getMonth();draw()};
+$('prev').onclick=()=>step(-1);
+$('next').onclick=()=>step(1);
+const pad=x=>String(x).padStart(2,'0');
+$('export').onclick=()=>{
+ if(!window.XLSX){$('status').textContent='Excel support did not load. Check your connection and reload.';return}
+ const rows=Object.keys(saved).flatMap(k=>{
+  const [y,m,d]=k.split('-');
+  return saved[k].map(a=>({Date:y+'-'+pad(m)+'-'+pad(d),Album:a.t,Artist:a.a,Listened:a.heard?'Yes':'No','Apple Music':a.url||'',Cover:a.img||''}));
+ }).sort((a,b)=>a.Date.localeCompare(b.Date));
+ if(!rows.length){$('status').textContent='Add an album before exporting.';return}
+ const sheet=XLSX.utils.json_to_sheet(rows);
+ sheet['!cols']=[12,40,28,9,50,50].map(wch=>({wch}));
+ const book=XLSX.utils.book_new();
+ XLSX.utils.book_append_sheet(book,sheet,'Albums');
+ XLSX.writeFile(book,'album-calendar.xlsx');
+};
+$('import').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+ const f=e.target.files[0];e.target.value='';
+ if(!f)return;
+ try{
+  const book=XLSX.read(await f.arrayBuffer());
+  const web=u=>/^https:\/\/[^"\\\s]+$/.test(u||'')?u:'';
+  let count=0;
+  XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]]).forEach(r=>{
+   let y,m,d;
+   if(typeof r.Date==='number'){const c=XLSX.SSF.parse_date_code(r.Date);y=c.y;m=c.m;d=c.d}
+   else [y,m,d]=String(r.Date).split('-').map(Number);
+   if(!y||!(m>=1&&m<=12)||!(d>=1&&d<=31)||!r.Album)return;
+   const k=key(y,m-1,d),list=saved[k]=saved[k]||[];
+   const item={t:String(r.Album),a:String(r.Artist||''),heard:r.Listened==='Yes',url:web(r['Apple Music']),img:web(r.Cover)};
+   const old=list.findIndex(x=>x.t===item.t&&x.a===item.a);
+   if(old<0)list.push(item);else list[old]=item;
+   count++;
+  });
+  save();draw();
+  $('status').textContent=count?'Imported '+count+' albums.':'No albums found in that file.';
+ }catch(x){$('status').textContent='That file could not be read. Use one exported from this calendar.'}
+};
+draw();
+</script>
+</body>
+</html>
